@@ -69,6 +69,128 @@ print(classification_report(y_test, y_pred))
 print(confusion_matrix(y_test, y_pred))
 
 
+from sklearn.metrics import accuracy_score, roc_auc_score, confusion_matrix
+from statsmodels.stats.proportion import proportion_confint
+
+# ========================================
+# Holdout validation: sample assignments,
+# class counts, confusion matrix, 95% CI
+# ========================================
+
+# 1. Sample assignments
+assignments = pd.concat([
+    pd.DataFrame({
+        "Sample": X_train.index,
+        "Group": np.asarray(y_train),
+        "Set": "Training"
+    }),
+    pd.DataFrame({
+        "Sample": X_test.index,
+        "Group": np.asarray(y_test),
+        "Set": "Holdout test"
+    })
+], ignore_index=True)
+
+assignments = assignments.sort_values(
+    ["Set", "Group", "Sample"]
+)
+
+assignments.to_csv(
+    "RF_holdout_sample_assignments.csv",
+    index=False
+)
+
+class_counts = pd.crosstab(
+    assignments["Set"],
+    assignments["Group"]
+).reindex(
+    index=["Training", "Holdout test"],
+    columns=["Control", "G1"],
+    fill_value=0
+)
+
+class_counts["Total"] = class_counts.sum(axis=1)
+class_counts.to_csv("RF_holdout_class_counts.csv")
+
+print("\nSample assignments:")
+print(assignments.to_string(index=False))
+print("\nClass counts:")
+print(class_counts)
+
+# 2. Confusion matrix
+labels = ["Control", "G1"]
+
+cm = confusion_matrix(y_test, y_pred, labels=labels)
+
+cm_df = pd.DataFrame(
+    cm,
+    index=["Actual Control", "Actual G1"],
+    columns=["Predicted Control", "Predicted G1"]
+)
+
+cm_df.to_csv("RF_holdout_confusion_matrix.csv")
+
+print("\nHoldout confusion matrix:")
+print(cm_df)
+
+# 3. Accuracy and Wilson 95% CI
+n_test = len(y_test)
+n_correct = np.sum(np.asarray(y_test) == y_pred)
+accuracy = accuracy_score(y_test, y_pred)
+
+acc_low, acc_high = proportion_confint(
+    count=n_correct,
+    nobs=n_test,
+    alpha=0.05,
+    method="wilson"
+)
+
+# 4. Holdout AUC and stratified bootstrap CI
+g1_index = list(rf.classes_).index("G1")
+y_prob = rf.predict_proba(X_test)[:, g1_index]
+
+y_binary = (np.asarray(y_test) == "G1").astype(int)
+holdout_auc = roc_auc_score(y_binary, y_prob)
+
+rng = np.random.default_rng(66)
+boot_aucs = []
+
+control_idx = np.where(y_binary == 0)[0]
+g1_idx = np.where(y_binary == 1)[0]
+
+for _ in range(5000):
+    idx = np.concatenate([
+        rng.choice(control_idx, len(control_idx), replace=True),
+        rng.choice(g1_idx, len(g1_idx), replace=True)
+    ])
+    boot_aucs.append(
+        roc_auc_score(y_binary[idx], y_prob[idx])
+    )
+
+auc_low, auc_high = np.percentile(
+    boot_aucs, [2.5, 97.5]
+)
+
+metrics = pd.DataFrame([{
+    "N_test": n_test,
+    "N_correct": n_correct,
+    "Accuracy": accuracy,
+    "Accuracy_CI_low": acc_low,
+    "Accuracy_CI_high": acc_high,
+    "AUC": holdout_auc,
+    "AUC_CI_low": auc_low,
+    "AUC_CI_high": auc_high
+}])
+
+metrics.to_csv("RF_holdout_metrics_CI.csv", index=False)
+
+print(f"\nHoldout accuracy: {accuracy:.3f}")
+print(f"95% Wilson CI: [{acc_low:.3f}, {acc_high:.3f}]")
+print(f"Holdout AUC: {holdout_auc:.3f}")
+print(f"95% Bootstrap AUC CI: [{auc_low:.3f}, {auc_high:.3f}]")
+
+
+
 # =========================
 # 6. feature importance
 # =========================
@@ -152,6 +274,11 @@ cv = StratifiedKFold(
 aucs = []
 roc_results = []
 
+from sklearn.metrics import accuracy_score
+
+fold_metrics = []
+cv_assignments = []
+
 for i, (train_idx, test_idx) in enumerate(cv.split(X, y)):
 
     X_train = X.iloc[train_idx]
@@ -166,6 +293,21 @@ for i, (train_idx, test_idx) in enumerate(cv.split(X, y)):
     )
 
     rf_cv.fit(X_train, y_train)
+    y_pred_cv = rf_cv.predict(X_test)
+
+    fold_metrics.append({
+        "Fold": i + 1,
+        "Control_n": np.sum(np.asarray(y_test) == "Control"),
+        "G1_n": np.sum(np.asarray(y_test) == "G1"),
+        "Accuracy": accuracy_score(y_test, y_pred_cv)
+    })
+
+    for sample, group in zip(X_test.index, y_test):
+        cv_assignments.append({
+            "Fold": i + 1,
+            "Sample": sample,
+            "Group": group
+        })
 
     # Make sure the probability corresponds to G1
     g1_index = list(rf_cv.classes_).index("G1")
@@ -186,21 +328,60 @@ for i, (train_idx, test_idx) in enumerate(cv.split(X, y)):
         "tpr": tpr,
         "auc": roc_auc
     })
+    
+for row, fold_auc in zip(fold_metrics, aucs):
+    row["AUC"] = fold_auc
+
+pd.DataFrame(fold_metrics).to_csv(
+    "RF_5fold_metrics.csv", index=False
+)
+
+pd.DataFrame(cv_assignments).to_csv(
+    "RF_5fold_sample_assignments.csv", index=False
+)
+
+
 
 # Calculate mean AUC across folds
 mean_auc = np.mean(aucs)
 std_auc = np.std(aucs)
 
-# Use the first fold as the representative ROC curve
-rep_roc = roc_results[0]
 
-plt.figure(figsize=(2.8,2.8))
+# Mean ROC curve across five folds
+mean_fpr = np.linspace(0, 1, 100)
+interpolated_tprs = []
 
+for result in roc_results:
+    interp_tpr = np.interp(
+        mean_fpr,
+        result["fpr"],
+        result["tpr"]
+    )
+    interp_tpr[0] = 0.0
+    interpolated_tprs.append(interp_tpr)
+
+mean_tpr = np.mean(interpolated_tprs, axis=0)
+mean_tpr[-1] = 1.0
+
+plt.figure(figsize=(2.8, 2.8))
+
+# Individual fold ROC curves
+for result in roc_results:
+    plt.plot(
+        result["fpr"],
+        result["tpr"],
+        lw=1,
+        color="skyblue",
+        alpha=0.3
+    )
+
+# Mean ROC curve
 plt.plot(
-    rep_roc["fpr"],
-    rep_roc["tpr"],
-    lw=2.5
-    #label=f"Mean AUC = {mean_auc:.3f} ± {std_auc:.3f}"
+    mean_fpr,
+    mean_tpr,
+    color="skyblue",
+    lw=2.5,
+    label=f"Mean AUC = {mean_auc:.3f} ± {std_auc:.3f}"
 )
 
 # Random classifier reference line
@@ -212,14 +393,12 @@ plt.plot(
     lw=1.5
 )
 
-# 标题
 plt.title(
     "5-fold Cross-validation ROC",
     fontsize=10,
     fontweight="bold"
 )
 
-# 坐标轴标题
 plt.xlabel(
     "False Positive Rate",
     fontsize=10,
@@ -232,14 +411,12 @@ plt.ylabel(
     fontweight="bold"
 )
 
-# 坐标轴刻度
 plt.xticks(fontsize=14)
 plt.yticks(fontsize=14)
 
-# 图例
 plt.legend(
     loc="lower right",
-    fontsize=10,
+    fontsize=6,
     frameon=False
 )
 
